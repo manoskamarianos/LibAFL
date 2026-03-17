@@ -29,6 +29,7 @@ default = [
   "cmplog-instructions",
   "ctx",
   "dump-cfg",
+  "sys-feedback",
 ]
 
 # llvm passes
@@ -39,6 +40,7 @@ coverage-accounting = []
 cmplog-instructions = []
 ctx = []
 dump-cfg = []
+sys-feedback = []
 
 [build-dependencies]
 cc = { workspace = true, features = ["parallel"] }
