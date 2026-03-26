@@ -23,6 +23,9 @@ use nix::{
     sys::signal::{SigHandler, Signal},
     unistd::Pid,
 };
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use nix::sys::ptrace;
 use shmem_providers::{ShMem, ShMemId, ShMemProvider};
 
 #[cfg(feature = "cmplog_extended_instrumentation")]
@@ -30,11 +33,15 @@ use crate::cmps::EXTENDED_CMPLOG_MAP_PTR;
 #[cfg(feature = "cmplog")]
 use crate::cmps::{AflppCmpLogMap, CMPLOG_MAP_PTR};
 use crate::coverage::{__afl_map_size, EDGES_MAP_PTR, INPUT_LENGTH_PTR, INPUT_PTR, SHM_FUZZING};
+use crate::coverage::{__afl_syscalls_map_ptr, __afl_syscalls_map_size};
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 use crate::{
     coverage::{__token_start, __token_stop},
     has_autotokens,
 };
+
+/// Env var containing the shared-memory id for the syscall coverage map.
+pub const SYSCALLS_SHM_ENV_VAR: &str = "__AFL_SYSCALL_SHM_ID";
 
 /// SAFETY:
 ///
@@ -106,12 +113,12 @@ fn shmem_into_raw<T: Sized>(shmem: impl ShMem) -> *mut T {
     manually_dropped.as_mut_ptr().cast()
 }
 
-fn map_shared_memory_common<SHM: ShMemProvider>(
+fn map_shared_memory_common_with_size<SHM: ShMemProvider>(
     shmem_provider: &mut SHM,
     map_env_var: &str,
     map_size_env_var: &str,
     map_size_default_fallback: usize,
-) -> Result<*mut u8, Error> {
+) -> Result<(*mut u8, usize), Error> {
     let Ok(id_str) = std::env::var(map_env_var) else {
         write_error_to_forkserver(FS_ERROR_SHM_OPEN)?;
         return Err(Error::illegal_argument(format!(
@@ -128,7 +135,22 @@ fn map_shared_memory_common<SHM: ShMemProvider>(
 
     let shmem = shmem_provider.shmem_from_id_and_size(ShMemId::from_string(&id_str), map_size)?;
 
-    Ok(shmem_into_raw(shmem))
+    Ok((shmem_into_raw(shmem), map_size))
+}
+
+fn map_shared_memory_common<SHM: ShMemProvider>(
+    shmem_provider: &mut SHM,
+    map_env_var: &str,
+    map_size_env_var: &str,
+    map_size_default_fallback: usize,
+) -> Result<*mut u8, Error> {
+    let (ptr, _size) = map_shared_memory_common_with_size(
+        shmem_provider,
+        map_env_var,
+        map_size_env_var,
+        map_size_default_fallback,
+    )?;
+    Ok(ptr)
 }
 
 /// Guard [`map_shared_memory`] is invoked only once
@@ -151,6 +173,33 @@ fn map_shared_memory_internal<SHM: ShMemProvider>(shmem_provider: &mut SHM) -> R
         map_shared_memory_common(shmem_provider, SHM_ENV_VAR, AFL_MAP_SIZE_ENV_VAR, 65536)?;
     unsafe {
         EDGES_MAP_PTR = target_ptr;
+    }
+    Ok(())
+}
+
+/// Guard [`map_syscalls_shared_memory`] is invoked only once.
+static SYSCALL_SHM_MAP_GUARD: OnceLock<()> = OnceLock::new();
+
+/// Map a shared memory region for syscall coverage.
+///
+/// The [`SYSCALLS_MAP_PTR`](crate::coverage::SYSCALLS_MAP_PTR) will be updated.
+pub fn map_syscalls_shared_memory<SHM: ShMemProvider>(
+    shmem_provider: &mut SHM,
+) -> Result<(), Error> {
+    if SYSCALL_SHM_MAP_GUARD.set(()).is_err() {
+        return Err(Error::illegal_state("syscall shared memory has been mapped before"));
+    }
+
+    let (target_ptr, map_size) = map_shared_memory_common_with_size(
+        shmem_provider,
+        SYSCALLS_SHM_ENV_VAR,
+        AFL_MAP_SIZE_ENV_VAR,
+        65536,
+    )?;
+
+    unsafe {
+        __afl_syscalls_map_ptr = target_ptr;
+        __afl_syscalls_map_size = map_size;
     }
     Ok(())
 }
@@ -375,6 +424,225 @@ impl ForkserverParent for MaybePersistentForkserverParent {
             self.child_stopped = true;
         }
         Ok(status)
+    }
+}
+
+/// Forkserver parent that traces syscalls via ptrace and writes syscall coverage
+/// into the syscall shared-memory map.
+///
+/// Note: This is x86_64 + non-persistent only in the initial version.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[derive(Debug, Default)]
+pub struct PtraceSyscallForkserverParent {
+    last_child_pid: Option<i32>,
+    old_sigchld_handler: Option<SigHandler>,
+    old_sigterm_handler: Option<SigHandler>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl PtraceSyscallForkserverParent {
+    #[must_use]
+    /// Create a new ptrace syscall-tracing forkserver parent.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl ForkserverParent for PtraceSyscallForkserverParent {
+    fn pre_fuzzing(&mut self) -> Result<(), Error> {
+        // Persistent mode uses stop/resume and expects AFL-like behavior.
+        // ptrace syscall-stop frequency is too high to reliably combine with that,
+        // so we fail fast in v1.
+        if std::env::var("__AFL_PERSISTENT").as_deref() == Ok("1") {
+            return Err(Error::unsupported(
+                "PtraceSyscallForkserverParent: persistent mode is not supported in v1",
+            ));
+        }
+
+        let old_sigchld_handler =
+            (unsafe { nix::sys::signal::signal(Signal::SIGCHLD, SigHandler::SigDfl) })
+                .inspect_err(|_| {
+                    log::error!("Fail to swap signal handler for SIGCHLD.");
+                })?;
+        self.old_sigchld_handler = Some(old_sigchld_handler);
+
+        let old_sigterm_handler = (unsafe {
+            nix::sys::signal::signal(Signal::SIGTERM, SigHandler::Handler(std_handle_sigterm))
+        })
+        .inspect_err(|_| {
+            log::error!("Fail to swap signal handler for SIGTERM.");
+        })?;
+        self.old_sigterm_handler = Some(old_sigterm_handler);
+
+        Ok(())
+    }
+
+    fn spawn_child(&mut self, _was_killed: bool) -> Result<ForkResult, Error> {
+        if STOP_SOON.load(Ordering::Relaxed) {
+            if let Some(child_pid) = self.last_child_pid.take() {
+                nix::sys::signal::kill(Pid::from_raw(child_pid), Signal::SIGKILL)?;
+            }
+            std::process::exit(0);
+        }
+
+        let fork_result = (unsafe { libafl_bolts::os::fork() }).inspect_err(|_| {
+            log::error!("fork");
+        })?;
+
+        match &fork_result {
+            ForkResult::Parent(child_pid) => {
+                self.last_child_pid = Some(child_pid.pid);
+            }
+            ForkResult::Child => unsafe {
+                // unwrap here: the field is assigned in `pre_fuzzing`
+                nix::sys::signal::signal(
+                    Signal::SIGCHLD,
+                    self.old_sigchld_handler.take().unwrap(),
+                )
+                .inspect_err(|_| {
+                    log::error!("Fail to restore signal handler for SIGCHLD.");
+                })?;
+
+                // unwrap here: the field is assigned in `pre_fuzzing`
+                nix::sys::signal::signal(
+                    Signal::SIGTERM,
+                    self.old_sigterm_handler.take().unwrap(),
+                )
+                .inspect_err(|_| {
+                    log::error!("Fail to restore signal handler for SIGTERM.");
+                })?;
+
+                // Enable syscall tracing for this child.
+                if let Err(e) = ptrace::traceme() {
+                    eprintln!("ptrace::traceme failed: {e}");
+                    libc::exit(1);
+                }
+
+                // Stop until the tracer is ready.
+                let _ = nix::sys::signal::raise(Signal::SIGSTOP);
+            }
+        }
+
+        Ok(fork_result)
+    }
+
+    fn handle_child_requests(&mut self) -> Result<i32, Error> {
+        let child_pid = Pid::from_raw(
+            *self
+                .last_child_pid
+                .as_ref()
+                .expect("spawn_child must set last_child_pid"),
+        );
+
+        // Wait for the child to stop (due to SIGSTOP after TRACEME).
+        let mut status: libc::c_int = 0;
+        let wait_ret = unsafe { libc::waitpid(child_pid.as_raw(), &mut status, 0) };
+        if wait_ret < 0 {
+            return Err(Error::unknown(format!(
+                "waitpid failed while waiting for initial SIGSTOP (errno {})",
+                unsafe { libc::__errno_location().read() }
+            )));
+        }
+        if !libc::WIFSTOPPED(status) {
+            return Err(Error::unknown(format!(
+                "unexpected initial child state while tracing (status {status})"
+            )));
+        }
+
+        // Enable ptrace syscall-stop reporting and ensure child is killed if we die.
+        let options =
+            ptrace::Options::PTRACE_O_TRACESYSGOOD | ptrace::Options::PTRACE_O_EXITKILL;
+        ptrace::setoptions(child_pid, options)?;
+
+        let map_ptr = unsafe { __afl_syscalls_map_ptr };
+        let map_size = unsafe { __afl_syscalls_map_size };
+
+        if map_ptr.is_null() {
+            return Err(Error::illegal_state(
+                "syscall map pointer is null (did you forget map_syscalls_shared_memory?)",
+            ));
+        }
+        if map_size == 0 {
+            return Err(Error::illegal_state(
+                "syscall map size is zero (invalid configuration)",
+            ));
+        }
+        if !map_size.is_power_of_two() {
+            return Err(Error::illegal_state(format!(
+                "syscall map size {map_size} is not a power-of-two; v1 assumes AFL-like indexing"
+            )));
+        }
+        let mask = map_size - 1;
+
+        let mut in_syscall = false;
+        let mut prev_loc: u32 = 0;
+        let mut pending_signal: Option<Signal> = None;
+
+        loop {
+            ptrace::syscall(child_pid, pending_signal)?;
+
+            status = 0;
+            let wait_ret = unsafe { libc::waitpid(child_pid.as_raw(), &mut status, 0) };
+            if wait_ret < 0 {
+                return Err(Error::unknown(format!(
+                    "waitpid failed during tracing loop (errno {})",
+                    unsafe { libc::__errno_location().read() }
+                )));
+            }
+
+            if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                return Ok(status);
+            }
+
+            if !libc::WIFSTOPPED(status) {
+                // Unexpected; keep going.
+                pending_signal = None;
+                continue;
+            }
+
+            let sig = libc::WSTOPSIG(status);
+
+            // Syscall stops are SIGTRAP | 0x80 with PTRACE_O_TRACESYSGOOD enabled.
+            if sig == (libc::SIGTRAP | 0x80) {
+                let regs = ptrace::getregs(child_pid)?;
+                let sysno = regs.orig_rax;
+                let ret = regs.rax as i64;
+
+                let phase: u32 = if in_syscall { 1 } else { 0 };
+                let retval_bucket: u8 = if phase == 1 {
+                    if ret >= 0 {
+                        0
+                    } else {
+                        let errno = (-ret) as u64;
+                        if errno > 255 { 255 } else { errno as u8 }
+                    }
+                } else {
+                    0
+                };
+
+                // AFL-like mixing of state.
+                let cur: u32 = (sysno as u32)
+                    .wrapping_mul(2654435761u32)
+                    .wrapping_add(phase.wrapping_mul(1013904223u32))
+                    .wrapping_add(retval_bucket as u32);
+
+                let idx = ((cur ^ prev_loc) as usize) & mask;
+                unsafe {
+                    let cell = map_ptr.add(idx);
+                    let old = core::ptr::read(cell);
+                    core::ptr::write(cell, old.wrapping_add(1));
+                }
+                prev_loc = cur >> 1;
+
+                in_syscall = !in_syscall;
+                pending_signal = None;
+            } else {
+                // Forward non-syscall stop signals to the tracee, otherwise signals
+                // like SIGABRT may get swallowed and we won't observe crashes correctly.
+                pending_signal = Signal::try_from(sig).ok();
+            }
+        }
     }
 }
 

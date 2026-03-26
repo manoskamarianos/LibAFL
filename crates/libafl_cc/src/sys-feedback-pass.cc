@@ -1,11 +1,12 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <ostream>
 #include "common-llvm.h"
 #ifndef _WIN32
-  #include <unistd.h>
-  #include <sys/time.h>
+#include <unistd.h>
+#include <sys/time.h>
 #else
-  #include <io.h>
+#include <io.h>
 #endif
 #include <string.h>
 #include <sys/types.h>
@@ -47,77 +48,106 @@ using namespace llvm;
 
 namespace {
 
-class FunctionLogging : public PassInfoMixin<FunctionLogging> {
- public:
-  FunctionLogging() {
+class SyscallFeedback : public PassInfoMixin<SyscallFeedback> {
+public:
+  SyscallFeedback() {
   }
 
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM);
 
- protected:
+protected:
   uint32_t map_size = MAP_SIZE;
 
- private:
+private:
   bool isLLVMIntrinsicFn(StringRef &n) {
     // Not interested in these LLVM's functions
 #if LLVM_VERSION_MAJOR >= 18
     if (n.starts_with("llvm.")) {
-#else
-    if (n.startswith("llvm.")) {
-#endif
-      return true;
-    } else {
-      return false;
+      #else
+      if (n.startswith("llvm.")) {
+        #endif
+        return true;
+      } else {
+        return false;
+      }
     }
-  }
-};
+  };
 
 }  // namespace
 
 extern "C" ::llvm::PassPluginLibraryInfo LLVM_ATTRIBUTE_WEAK
 llvmGetPassPluginInfo() {
   return {LLVM_PLUGIN_API_VERSION, "SyscallFeedbackPass", "v0.1",
-          /* lambda to insert our pass into the pass pipeline. */
-          [](PassBuilder &PB) {
-            PB.registerOptimizerLastEPCallback(
-                [](ModulePassManager &MPM, OptimizationLevel OL
+    /* lambda to insert our pass into the pass pipeline. */
+    [](PassBuilder &PB) {
+      PB.registerOptimizerLastEPCallback(
+        [](ModulePassManager &MPM, OptimizationLevel OL
 #if LLVM_VERSION_MAJOR >= 20
-                   ,
-                   ThinOrFullLTOPhase Phase
+           ,
+           ThinOrFullLTOPhase Phase
 #endif
-                ) { MPM.addPass(FunctionLogging()); });
-          }};
+           ) { MPM.addPass(SyscallFeedback()); });
+    }};
 }
 
-PreservedAnalyses FunctionLogging::run(Module &M, ModuleAnalysisManager &MAM) {
+PreservedAnalyses SyscallFeedback::run(Module &M, ModuleAnalysisManager &MAM) {
   LLVMContext   &C = M.getContext();
   auto           moduleName = M.getName();
   Type          *VoidTy = Type::getVoidTy(C);
   IntegerType   *Int8Ty = IntegerType::getInt8Ty(C);
   IntegerType   *Int32Ty = IntegerType::getInt32Ty(C);
   IntegerType   *Int64Ty = IntegerType::getInt64Ty(C);
-  FunctionCallee callHook;
-  callHook =
-      M.getOrInsertFunction("__libafl_target_call_hook", VoidTy, Int64Ty);
-  uint32_t rand_seed;
+  FunctionCallee sancovHook;
+  sancovHook =
+    M.getOrInsertFunction("__sanitizer_cov_trace_pc_guard", VoidTy, PointerType::get(C, 0));
 
-  rand_seed = time(NULL);
-  srand(rand_seed);
   for (auto &F : M) {
-    int has_calls = 0;
-
     if (isIgnoreFunction(&F)) { continue; }
     if (F.size() < 1) { continue; }
-    // instrument the first basic block of this fn
-    BasicBlock &entry = F.front();
-    std::size_t function_id = std::hash<std::string>{}(F.getName().str());
-    IRBuilder<> IRB(&entry);
-    IRB.SetInsertPoint(&entry.front());
-    std::vector<Value *> args;
-    llvm::Value         *value = llvm::ConstantInt::get(
-        llvm::Type::getInt64Ty(F.getContext()), function_id);
-    args.push_back(value);
-    IRB.CreateCall(callHook, args);
+
+    for (auto &BB : F) {
+      Value *Guard = NULL;
+
+      for (Instruction &I : BB) {
+        bool instrumentThisI = false;
+
+        if (auto *CI = dyn_cast<CallInst>(&I)) {
+          // get basic blocks guard 
+          if (auto *CalledF = CI->getCalledFunction()) {
+            errs() << "Function Name: " << CalledF->getName() << "\n";
+
+            if (CalledF->getName() == "__sanitizer_cov_trace_pc_guard") {
+              Guard = CI->getArgOperand(0);
+              continue;
+            }
+          }
+
+          // check inline asm syscall
+          if (CI->isInlineAsm()) {
+            auto *IA = cast<InlineAsm>(CI->getCalledOperand());
+            auto AsmStr = IA->getAsmString();
+
+            if (AsmStr.contains("syscall") ||    // x86-64
+                AsmStr.contains("int 0x80") ||   // x86-32
+                AsmStr.contains("svc #0")) {     // ARM / ARM64
+              instrumentThisI = true;
+            }
+          }
+
+          // check libc wrapper
+          if (auto *CalledF = CI->getCalledFunction()) {
+            if (CalledF->getName() == "syscall") {
+              instrumentThisI = true;
+            }
+          }
+
+          if (instrumentThisI && Guard) {
+            IRBuilder<> IRB(&I);
+            IRB.CreateCall(sancovHook, {Guard});
+          }
+        }
+      }
+    } 
   }
 
   auto PA = PreservedAnalyses::all();

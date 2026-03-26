@@ -109,16 +109,27 @@ pub fn main() {
         HitcountsMapObserver::new(StdMapObserver::new("shared_mem", shmem_buf)).track_indices()
     };
 
+    // Allocate a separate shared memory map for syscall coverage.
+    let mut syscall_shmem = shmem_provider.new_shmem(MAP_SIZE).unwrap();
+    unsafe {
+        syscall_shmem.write_to_env("__AFL_SYSCALL_SHM_ID").unwrap();
+    }
+    let syscall_buf = syscall_shmem.as_slice_mut();
+    let sys_observer = unsafe { StdMapObserver::new("syscalls", syscall_buf) };
+
     // Create an observation channel to keep track of the execution time
     let time_observer = TimeObserver::new("time");
 
     // Feedback to rate the interestingness of an input
     // This one is composed by two Feedbacks in OR
+    // Feedback to rate the interestingness of an input.
+    // We combine edge coverage, syscall coverage, and runtime behavior calibration.
     let mut feedback = feedback_or!(
-        // New maximization map feedback linked to the edges observer and the feedback state
         MaxMapFeedback::new(&edges_observer),
-        // Time feedback, this one does not need a feedback state
-        TimeFeedback::new(&time_observer)
+        feedback_or!(
+            MaxMapFeedback::new(&sys_observer),
+            TimeFeedback::new(&time_observer)
+        )
     );
 
     // A feedback to choose if an input is a solution or not
@@ -126,9 +137,11 @@ pub fn main() {
     let mut objective = feedback_and_fast!(
         // Must be a crash
         CrashFeedback::new(),
-        // Take it only if trigger new coverage over crashes
-        // Uses `with_name` to create a different history from the `MaxMapFeedback` in `feedback` above
-        MaxMapFeedback::with_name("mapfeedback_metadata_objective", &edges_observer)
+        // Take it only if it triggers new syscall coverage over crashes.
+        MaxMapFeedback::with_name(
+            "syscall_mapfeedback_metadata_objective",
+            &sys_observer,
+        )
     );
 
     // create a State from scratch
@@ -170,6 +183,7 @@ pub fn main() {
     let args = opt.arguments;
 
     let observer_handle = edges_observer.handle();
+    let syscall_observer_handle = sys_observer.handle();
 
     let mut tokens = Tokens::new();
     let mut executor = ForkserverExecutor::builder()
@@ -178,14 +192,18 @@ pub fn main() {
         .shmem_provider(&mut shmem_provider)
         .autotokens(&mut tokens)
         .parse_afl_cmdline(args)
+        // .env("AFL_SYSCALL_PTRACE", "1")
         .coverage_map_size(MAP_SIZE)
         .timeout(Duration::from_millis(opt.timeout))
         .kill_signal(opt.signal)
-        .build(tuple_list!(time_observer, edges_observer))
+        .build(tuple_list!(time_observer, edges_observer, sys_observer))
         .unwrap();
 
     if let Some(dynamic_map_size) = executor.coverage_map_size() {
         executor.observers_mut()[&observer_handle]
+            .as_mut()
+            .truncate(dynamic_map_size);
+        executor.observers_mut()[&syscall_observer_handle]
             .as_mut()
             .truncate(dynamic_map_size);
     }

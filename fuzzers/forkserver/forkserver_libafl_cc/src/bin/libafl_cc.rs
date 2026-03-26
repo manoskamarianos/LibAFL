@@ -17,14 +17,32 @@ pub fn main() {
         dir.pop();
 
         let mut cc = ClangWrapper::new();
+
+        let pass_path = std::path::PathBuf::from(libafl_cc::clang::OUT_DIR)
+        .join(format!("sys-feedback-pass.{}", if cfg!(target_os = "windows") {
+            "dll"
+        } else if cfg!(target_vendor = "apple") {
+            "dylib"
+        } else {
+            "so"
+        })); 
+
         if let Some(code) = cc
             .cpp(is_cpp)
             // silence the compiler wrapper output, needed for some configure scripts.
             .silence(true)
             .parse_args(&args)
             .expect("Failed to parse the command line")
+            // Some environments may inject `-fsanitize=undefined` via global CFLAGS.
+            // Disable it here to avoid requiring a matching compiler-rt (ubsan standalone).
+            .add_arg("-fno-sanitize=undefined")
             // Enable libafl's coverage instrumentation
             .add_arg("-fsanitize-coverage=trace-pc-guard")
+            // Load LLVM pass for both legacy/new pass manager paths
+            .add_arg("-Xclang").add_arg("-load")
+            .add_arg("-Xclang").add_arg(pass_path.to_string_lossy())
+            .add_arg("-Xclang")
+            .add_arg(format!("-fpass-plugin={}", pass_path.to_string_lossy())) 
             // Imitate afl-cc's compile definitions 
             .add_arg("-D__AFL_FUZZ_INIT()=int __afl_sharedmem_fuzzing = 1;extern unsigned int *__afl_fuzz_len;extern unsigned char *__afl_fuzz_ptr;unsigned char __afl_fuzz_alt[1048576];unsigned char *__afl_fuzz_alt_ptr = __afl_fuzz_alt;void libafl_start_forkserver(void)")
             .add_arg("-D__AFL_FUZZ_TESTCASE_BUF=(__afl_fuzz_ptr ? __afl_fuzz_ptr : __afl_fuzz_alt_ptr)")

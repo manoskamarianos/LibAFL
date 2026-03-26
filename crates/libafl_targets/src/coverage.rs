@@ -58,6 +58,20 @@ pub use __afl_fuzz_len as INPUT_LENGTH_PTR;
 pub use __afl_fuzz_ptr as INPUT_PTR;
 pub use __afl_sharedmem_fuzzing as SHM_FUZZING;
 
+/// Pointer to the syscall coverage map written by the ptrace forkserver parent.
+///
+/// This is mapped at runtime by `map_syscalls_shared_memory`.
+#[allow(non_upper_case_globals)]
+pub static mut __afl_syscalls_map_ptr: *mut u8 = core::ptr::null_mut();
+
+/// Size of the syscall coverage map in bytes.
+///
+/// Kept separate from `__afl_map_size` to avoid coupling to edge-map resizing.
+#[allow(non_upper_case_globals)]
+pub static mut __afl_syscalls_map_size: usize = EDGES_MAP_DEFAULT_SIZE;
+
+pub use __afl_syscalls_map_ptr as SYSCALLS_MAP_PTR;
+
 /// Check if we have enabled autotokens
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub(crate) fn has_autotokens() -> bool {
